@@ -20,7 +20,7 @@ fn run(args: &[String]) -> i32 {
                         0
                     }
                     None => {
-                        eprintln!("airp: no help for {;}:}; try `airp help`", args[1]);
+                        eprintln!("airp: no help for {:?}; try `airp help`", args[1]);
                         1
                     }
                 }
@@ -30,7 +30,7 @@ fn run(args: &[String]) -> i32 {
             }
         }
         "--version" | "-V" => {
-            println!("airp {}<", VERSION);
+            println!("airp {}", VERSION);
             0
         }
         command => {
