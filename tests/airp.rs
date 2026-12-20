@@ -157,8 +157,8 @@ fn help_and_version_match_interface() {
     ] {
         assert!(help.contains(cmd), "help missing {cmd}");
     }
-    assert!(help.contains("airp make [dir] [--out <path>]"));
-    assert!(help.contains("airp push [dir|file.airp] [--repo <path>] [--dry-run]"));
+    assert!(help.contains("airp make [dir] [--out <path>] [--sign-key <secret.key>]"));
+    assert!(help.contains("airp push [dir|file.airp] [--repo <path>] [--dry-run] [--sign-key <secret.key>]"));
 
     let out = run(tmp.path(), &["help", "make"]);
     assert!(assert_ok(&out).contains("Deterministic archive"));
@@ -186,7 +186,11 @@ fn init_and_create_scaffold_templates() {
     let meta: Value =
         serde_json::from_str(&fs::read_to_string(tmp.path().join("demo/package.json")).unwrap())
             .unwrap();
-    assert_eq!(meta["format"], 2);
+    assert_eq!(meta["format"], 3);
+    assert_eq!(meta["protected"], false);
+    assert_eq!(meta["permissions"]["network"], "none");
+    assert_eq!(meta["permissions"]["filesystem"]["read"], serde_json::json!([]));
+    assert_eq!(meta["compat"]["targets"], serde_json::json!(["native"]));
     assert_eq!(meta["name"], "demo");
     assert_eq!(meta["version"], "0.1.0");
     assert_eq!(meta["release"], 1);
@@ -394,7 +398,7 @@ fn verify_rejects_tampering_and_unsafe_archives() {
     assert_ok(&run(tmp.path(), &["make", "demo"]));
     let archive_path = tmp.path().join("demo-0.1.0.airp");
     let verify = assert_ok(&run(tmp.path(), &["verify", "demo-0.1.0.airp"]));
-    assert!(verify.contains("demo 0.1.0: ok (1 payload file(s), 0 symlink(s), payload hash verified)"));
+    assert!(verify.contains("demo 0.1.0: ok (1 payload file(s), 0 symlink(s), payload hash verified, unsigned)"));
 
     let valid_pkg = {
         let mut zip = zip::ZipArchive::new(fs::File::open(&archive_path).unwrap()).unwrap();
@@ -647,7 +651,7 @@ fn info_update_doctor_and_redo() {
     let out = run(tmp3.path(), &["doctor", "demo"]);
     assert_eq!(out.status.code(), Some(1));
     let text = stdout(&out);
-    assert!(text.contains("[FAIL] format is 2"));
+    assert!(text.contains("[FAIL] format is 1 (want 2 or 3)"));
     assert!(text.contains("[warn] license is empty"));
     assert!(text.contains("[warn] description is empty"));
 }
