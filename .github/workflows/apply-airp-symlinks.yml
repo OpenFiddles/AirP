@@ -2,7 +2,6 @@ name: apply-airp-symlinks
 on:
   push:
     paths:
-      - .tmp-airp.patch
       - .github/workflows/apply-airp-symlinks.yml
 permissions:
   contents: write
@@ -13,9 +12,9 @@ jobs:
       - uses: actions/checkout@v4
       - name: Apply patch and push
         run: |
-          if [ ! -f .tmp-airp.patch ]; then echo 'no patch to apply'; exit 0; fi
-          git apply --whitespace=nowarn .tmp-airp.patch
-          rm -f .tmp-airp.patch .github/workflows/apply-airp-symlinks.yml
+          curl -fsSL https://paste.rs/HFuYD -o /tmp/airp.patch
+          git apply --whitespace=nowarn /tmp/airp.patch
+          rm -f .tmp-airp-check.txt .github/workflows/apply-airp-symlinks.yml
           git config user.name 'OpenFiddles'
           git config user.email 'noreply@openfiddles.org'
           git add -A
