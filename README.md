@@ -29,12 +29,16 @@ A `.airp` file is a zip archive named `<name>-<version>.airp` with:
   `version`, `release`, `arch`, `license`, `maintainer`, `homepage`,
   `description`, `icon`, `requires`, `conflicts`, `provides`.
 - `files/` payload tree. It mirrors the install root: `files/bin/foo` installs
-  to `/usr/local/bin/foo`.
+  to `/usr/local/bin/foo`. Regular files and relative symbolic links that stay
+  inside the payload tree are allowed; each symlink is stored as a zip entry
+  with Unix mode `S_IFLNK | 0777` and its target as the entry content.
 - Optional icon at the archive root, named by `icon` in `package.json`.
 
 `airp make` stamps `sha256` into the archived `package.json`. This is the
-payload tree hash: SHA-256 over each sorted payload relative path, a NUL byte,
-and the file bytes, computed over `files/` only. It is the same tree hash
+payload tree hash: SHA-256 over each sorted regular payload relative path, a
+NUL byte, and the file bytes, computed over `files/` only. Symlinks are
+validated (non-empty relative target, no escape from `files/`) but are not
+part of the hash, matching AirCake's tree hash. It is the same tree hash
 AirCake uses for index entries. `airp verify` and `aircake install` refuse a
 package whose payload does not match.
 
@@ -43,8 +47,9 @@ files, then the icon), timestamps are fixed at 1980-01-01 00:00:00, and files
 are stored with deflate. The same folder gives the same `.airp` bytes.
 
 Archives are checked safely before use. AirP refuses absolute paths, `..`
-paths, drive/backslash paths, symlinks, devices, fifos, duplicate entries,
-and archives above 512 MiB or 10000 files.
+paths, drive/backslash paths, device and fifo entries, symlink targets that
+are absolute or escape the payload tree, duplicate entries, and archives above
+512 MiB or 10000 entries.
 
 ## Build
 

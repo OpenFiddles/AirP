@@ -1,5 +1,6 @@
 use crate::meta::{
-    sha256_bytes, tree_hash, unix_mode, validate_meta_object, PayloadFile, ValidatedMeta,
+    sha256_bytes, tree_hash, unix_mode, validate_meta_object, validate_symlink_target,
+    PayloadFile, ValidatedMeta,
 };
 use serde_json::{Map, Value};
 use std::collections::HashSet;
@@ -20,6 +21,7 @@ pub struct Built {
     pub name: String,
     pub version: String,
     pub payload_count: usize,
+    pub symlink_count: usize,
     pub payload_sha: String,
 }
 
@@ -51,6 +53,16 @@ pub fn build_airp(
         .map_err(|e| e.to_string())?;
 
     for item in payload {
+        if let Some(target) = &item.symlink_target {
+            writer
+                .add_symlink(
+                    item.archive_name.as_str(),
+                    target.as_str(),
+                    base.unix_permissions(0o777),
+                )
+                .map_err(|e| e.to_string())?;
+            continue;
+        }
         let mode = if item.mode == 0 {
             0o644
         } else {
@@ -88,13 +100,15 @@ pub fn build_airp(
         .map_err(|e| format!("{}: {}", out.display(), e))?;
 
     let bytes = fs::read(out).map_err(|e| format!("{}: {}", out.display(), e))?;
+    let symlink_count = payload.iter().filter(|p| p.symlink_target.is_some()).count();
     Ok(Built {
         out: out.to_path_buf(),
         size: bytes.len() as u64,
         file_sha: sha256_bytes(&bytes),
         name: validated.name.clone(),
         version: validated.version.clone(),
-        payload_count: payload.len(),
+        payload_count: payload.len() - symlink_count,
+        symlink_count,
         payload_sha,
     })
 }
@@ -104,6 +118,7 @@ pub struct ArchiveEntry {
     pub name: String,
     pub norm: String,
     pub size: u64,
+    pub is_symlink: bool,
 }
 
 pub struct LoadedArchive {
@@ -112,13 +127,14 @@ pub struct LoadedArchive {
     pub meta: Map<String, Value>,
     pub validated: ValidatedMeta,
     pub entries: Vec<ArchiveEntry>,
-    pub payload: Vec<(String, usize, u64)>,
+    pub payload: Vec<(String, usize, u64, bool)>,
 }
 
 pub struct VerifyOutcome {
     pub name: String,
     pub version: String,
     pub payload_count: usize,
+    pub symlink_count: usize,
     pub hash_recorded: bool,
 }
 
@@ -130,8 +146,8 @@ impl VerifyOutcome {
             "no payload hash recorded"
         };
         format!(
-            "{} {}: ok ({} payload file(s), {})",
-            self.name, self.version, self.payload_count, status
+            "{} {}: ok ({} payload file(s), {} symlink(s), {})",
+            self.name, self.version, self.payload_count, self.symlink_count, status
         )
     }
 }
@@ -271,9 +287,9 @@ fn precheck_central_directory(path: &str, data: &[u8], eocd: usize) -> Result<()
             .ok_or_else(|| format!("unsafe path in archive: {}", raw_name))?;
         let mode = external >> 16;
         let kind = mode & 0o170000;
-        if kind != 0 && kind != 0o100000 && kind != 0o040000 {
+        if kind != 0 && kind != 0o100000 && kind != 0o040000 && kind != 0o120000 {
             return Err(format!(
-                "refusing non-regular file in archive: {} (symlinks, devices and fifos are not allowed)",
+                "refusing non-regular file in archive: {} (devices and fifos are not allowed)",
                 raw_name
             ));
         }
@@ -320,9 +336,21 @@ impl LoadedArchive {
             ));
         }
         let mut files = Vec::with_capacity(self.payload.len());
-        for (rel, index, _) in &self.payload {
+        let mut symlink_count = 0usize;
+        for (rel, index, _, is_symlink) in &self.payload {
             let bytes = self.read_entry(*index)?;
-            files.push((rel.clone(), bytes));
+            if *is_symlink {
+                let target = String::from_utf8(bytes).map_err(|_| {
+                    format!(
+                        "{}: symlink {} has a non-UTF-8 target",
+                        self.validated.name, rel
+                    )
+                })?;
+                validate_symlink_target(rel, &target)?;
+                symlink_count += 1;
+            } else {
+                files.push((rel.clone(), bytes));
+            }
         }
         let actual = tree_hash(&files);
         let recorded = self
@@ -345,6 +373,7 @@ impl LoadedArchive {
             name: self.validated.name.clone(),
             version: self.validated.version.clone(),
             payload_count: files.len(),
+            symlink_count,
             hash_recorded,
         })
     }
@@ -376,9 +405,9 @@ pub fn load_archive(path: &str) -> Result<LoadedArchive, String> {
         let norm = normalize_path(&raw_name)
             .ok_or_else(|| format!("unsafe path in archive: {}", raw_name))?;
 
-        if kind != 0 && kind != 0o100000 && kind != 0o040000 {
+        if kind != 0 && kind != 0o100000 && kind != 0o040000 && kind != 0o120000 {
             return Err(format!(
-                "refusing non-regular file in archive: {} (symlinks, devices and fifos are not allowed)",
+                "refusing non-regular file in archive: {} (devices and fifos are not allowed)",
                 raw_name
             ));
         }
@@ -396,18 +425,20 @@ pub fn load_archive(path: &str) -> Result<LoadedArchive, String> {
             return Err("package archive is too large to unpack safely".to_string());
         }
 
+        let is_symlink = kind == 0o120000;
         entries.push(ArchiveEntry {
             index,
             name: raw_name.clone(),
             norm: norm.clone(),
             size,
+            is_symlink,
         });
         if norm == "package.json" {
             pkg_index = Some(index);
         }
         if let Some(rel) = norm.strip_prefix("files/") {
             if !rel.is_empty() {
-                payload.push((rel.to_string(), index, size));
+                payload.push((rel.to_string(), index, size, is_symlink));
             }
         }
     }

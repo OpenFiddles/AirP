@@ -226,8 +226,8 @@ pub fn print_built(built: &Built) {
         built.file_sha
     );
     println!(
-        "  {} {}, {} payload file(s), payload tree sha256 {}",
-        built.name, built.version, built.payload_count, built.payload_sha
+        "  {} {}, {} payload file(s), {} symlink(s), payload tree sha256 {}",
+        built.name, built.version, built.payload_count, built.symlink_count, built.payload_sha
     );
     println!("  install with: aircake install ./{}", built.out.display());
 }
@@ -448,9 +448,11 @@ pub fn doctor(args: &[String]) -> Result<(), String> {
         .unwrap_or_else(|| field_str(&meta, "name").trim().to_lowercase());
     let payload = match collect_payload(folder, &name) {
         Ok(p) => {
+            let links = p.iter().filter(|f| f.symlink_target.is_some()).count();
             println!(
-                "  [ok]   files/ payload present ({} file(s), no symlinks)",
-                p.len()
+                "  [ok]   files/ payload present ({} file(s), {} symlink(s))",
+                p.len() - links,
+                links
             );
             Some(p)
         }
@@ -688,9 +690,12 @@ fn copy_tree(src: &Path, dst: &Path) -> Result<(), String> {
     let meta = fs::symlink_metadata(src).map_err(|e| format!("{}: {}", src.display(), e))?;
     let ft = meta.file_type();
     if ft.is_symlink() {
-        return Err(format!("refusing symlink in package: {}", src.display()));
-    }
-    if ft.is_dir() {
+        let target = fs::read_link(src).map_err(|e| format!("{}: {}", src.display(), e))?;
+        if let Some(parent) = dst.parent() {
+            fs::create_dir_all(parent).map_err(|e| format!("{}: {}", parent.display(), e))?;
+        }
+        std::os::unix::fs::symlink(&target, dst).map_err(|e| format!("{}: {}", dst.display(), e))?;
+    } else if ft.is_dir() {
         fs::create_dir_all(dst).map_err(|e| format!("{}: {}", dst.display(), e))?;
         let mut entries: Vec<_> = fs::read_dir(src)
             .map_err(|e| format!("{}: {}", src.display(), e))?
@@ -726,8 +731,15 @@ fn extract_archive_source(archive: &LoadedArchive, dest: &Path) -> Result<(), St
         if let Some(parent) = out.parent() {
             fs::create_dir_all(parent).map_err(|e| format!("{}: {}", parent.display(), e))?;
         }
-        fs::write(&out, bytes).map_err(|e| format!("{}: {}", out.display(), e))?;
-        set_mode(&out, 0o644)?;
+        if entry.is_symlink {
+            let target = String::from_utf8(bytes)
+                .map_err(|_| format!("{}: symlink has a non-UTF-8 target", entry.name))?;
+            std::os::unix::fs::symlink(&target, &out)
+                .map_err(|e| format!("{}: {}", out.display(), e))?;
+        } else {
+            fs::write(&out, bytes).map_err(|e| format!("{}: {}", out.display(), e))?;
+            set_mode(&out, 0o644)?;
+        }
     }
     Ok(())
 }

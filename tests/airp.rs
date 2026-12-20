@@ -384,7 +384,7 @@ fn desktop_icon_is_included_at_root_last() {
     assert!(info.contains("payload sha256:"));
     assert!(info.contains("    desk.svg"));
     let verify = assert_ok(&run(tmp.path(), &["verify", "desk-0.1.0.airp"]));
-    assert!(verify.contains("3 payload file(s), payload hash verified"));
+    assert!(verify.contains("3 payload file(s), 0 symlink(s), payload hash verified"));
 }
 
 #[test]
@@ -394,7 +394,7 @@ fn verify_rejects_tampering_and_unsafe_archives() {
     assert_ok(&run(tmp.path(), &["make", "demo"]));
     let archive_path = tmp.path().join("demo-0.1.0.airp");
     let verify = assert_ok(&run(tmp.path(), &["verify", "demo-0.1.0.airp"]));
-    assert!(verify.contains("demo 0.1.0: ok (1 payload file(s), payload hash verified)"));
+    assert!(verify.contains("demo 0.1.0: ok (1 payload file(s), 0 symlink(s), payload hash verified)"));
 
     let valid_pkg = {
         let mut zip = zip::ZipArchive::new(fs::File::open(&archive_path).unwrap()).unwrap();
@@ -433,12 +433,8 @@ fn verify_rejects_tampering_and_unsafe_archives() {
         assert!(err.contains("unsafe path in archive"), "{name}: {err}");
     }
 
-    // Symlink, device, fifo entries (patched external attributes).
-    for (name, mode) in [
-        ("symlink.airp", 0o120777u32),
-        ("device.airp", 0o020644),
-        ("fifo.airp", 0o010644),
-    ] {
+    // Device and fifo entries (patched external attributes).
+    for (name, mode) in [("device.airp", 0o020644u32), ("fifo.airp", 0o010644)] {
         write_zip(
             &tmp.path().join(name),
             &[
@@ -453,6 +449,18 @@ fn verify_rejects_tampering_and_unsafe_archives() {
             "{name}: {err}"
         );
     }
+
+    // A symlink whose target escapes the payload root is refused.
+    write_zip(
+        &tmp.path().join("escape.airp"),
+        &[
+            ("package.json", &valid_pkg, 0o644),
+            ("files/bin/link", b"../../etc/passwd", 0o644),
+        ],
+    );
+    patch_central_mode(&tmp.path().join("escape.airp"), "files/bin/link", 0o120777);
+    let err = assert_fail(&run(tmp.path(), &["verify", "escape.airp"]));
+    assert!(err.contains("escapes payload root"), "{err}");
 
     // Duplicate entry (zip writer rejects duplicates, so patch a name).
     let dup_path = tmp.path().join("duplicate.airp");
@@ -595,14 +603,29 @@ fn info_update_doctor_and_redo() {
     assert!(stdout(&out).contains("recorded payload sha256 does not match files/"));
     assert!(stderr(&out).contains("problem(s) found"));
 
-    // Doctor detects symlink in payload.
+    // Symlinks in payload survive make and verify; escaping targets are refused.
     assert_ok(&run(tmp.path(), &["update", "demo", "--patch"]));
     #[cfg(unix)]
     {
-        std::os::unix::fs::symlink("/etc/passwd", tmp.path().join("demo/files/bin/link")).unwrap();
+        std::os::unix::fs::symlink("demo", tmp.path().join("demo/files/bin/link")).unwrap();
+        let out = assert_ok(&run(tmp.path(), &["make", "demo"]));
+        assert!(out.contains("payload file(s), 1 symlink(s)"));
+        let verify = assert_ok(&run(tmp.path(), &["verify", "demo-2.0.2.airp"]));
+        assert!(verify.contains("1 payload file(s), 1 symlink(s), payload hash verified"));
+        let mut zip = zip::ZipArchive::new(fs::File::open(tmp.path().join("demo-2.0.2.airp")).unwrap()).unwrap();
+        let mut target = String::new();
+        {
+            let entry = zip.by_name("files/bin/link").unwrap();
+            assert_eq!(entry.unix_mode().unwrap() & 0o170000, 0o120000);
+        }
+        zip.by_name("files/bin/link").unwrap().read_to_string(&mut target).unwrap();
+        assert_eq!(target, "demo");
+        std::fs::remove_file(tmp.path().join("demo/files/bin/link")).unwrap();
+        std::os::unix::fs::symlink("../../escape", tmp.path().join("demo/files/bin/link")).unwrap();
         let out = run(tmp.path(), &["doctor", "demo"]);
         assert_eq!(out.status.code(), Some(1));
-        assert!(stdout(&out).contains("refusing symlink in payload"));
+        assert!(stdout(&out).contains("escapes payload root"));
+        std::fs::remove_file(tmp.path().join("demo/files/bin/link")).unwrap();
     }
 
     // Doctor detects missing icon and bad format.

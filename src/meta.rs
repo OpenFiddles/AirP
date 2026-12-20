@@ -173,6 +173,40 @@ pub struct PayloadFile {
     pub archive_name: String,
     pub mode: u32,
     pub data: Vec<u8>,
+    pub symlink_target: Option<String>,
+}
+
+/// Refuse symlink targets that are empty, absolute, or escape the package tree.
+pub fn validate_symlink_target(rel: &str, target: &str) -> Result<(), String> {
+    if target.is_empty() || target.contains('\0') {
+        return Err(format!(
+            "refusing symlink {}: empty or invalid target",
+            rel
+        ));
+    }
+    if target.starts_with('/') || target.starts_with('\\') {
+        return Err(format!(
+            "refusing symlink {}: absolute target '{}'",
+            rel, target
+        ));
+    }
+    let mut parts: Vec<&str> = rel.split('/').collect();
+    parts.pop();
+    for part in target.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                if parts.pop().is_none() {
+                    return Err(format!(
+                        "refusing symlink {}: target '{}' escapes payload root",
+                        rel, target
+                    ));
+                }
+            }
+            p => parts.push(p),
+        }
+    }
+    Ok(())
 }
 
 pub fn collect_payload(folder: &Path, name: &str) -> Result<Vec<PayloadFile>, String> {
@@ -203,9 +237,25 @@ fn walk_payload(root: &Path, dir: &Path, out: &mut Vec<PayloadFile>) -> Result<(
         let meta = fs::symlink_metadata(&path).map_err(|e| format!("{}: {}", path.display(), e))?;
         let ft = meta.file_type();
         if ft.is_symlink() {
-            return Err(format!("refusing symlink in payload: {}", path.display()));
-        }
-        if ft.is_dir() {
+            let rel_path = path.strip_prefix(root).map_err(|e| e.to_string())?;
+            let rel = rel_path
+                .components()
+                .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+                .join("/");
+            let target = fs::read_link(&path)
+                .map_err(|e| format!("{}: {}", path.display(), e))?
+                .to_string_lossy()
+                .to_string();
+            validate_symlink_target(&rel, &target)?;
+            out.push(PayloadFile {
+                archive_name: format!("files/{}", rel),
+                rel,
+                mode: 0o777,
+                data: target.as_bytes().to_vec(),
+                symlink_target: Some(target),
+            });
+        } else if ft.is_dir() {
             walk_payload(root, &path, out)?;
         } else if ft.is_file() {
             let rel_path = path.strip_prefix(root).map_err(|e| e.to_string())?;
@@ -220,6 +270,7 @@ fn walk_payload(root: &Path, dir: &Path, out: &mut Vec<PayloadFile>) -> Result<(
                 rel,
                 mode: unix_mode(&meta),
                 data,
+                symlink_target: None,
             });
         } else {
             return Err(format!(
@@ -306,9 +357,13 @@ pub fn file_mode(path: &Path) -> u32 {
     }
 }
 
+/// SHA-256 over the regular payload files only. Symlinks are validated and
+/// recorded in the archive, but the tree hash matches AirCake's, which hashes
+/// regular files only.
 pub fn payload_hash(files: &[PayloadFile]) -> String {
     let pairs: Vec<(String, Vec<u8>)> = files
         .iter()
+        .filter(|p| p.symlink_target.is_none())
         .map(|p| (p.rel.clone(), p.data.clone()))
         .collect();
     tree_hash(&pairs)

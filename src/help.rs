@@ -65,7 +65,7 @@ airp update [dir] [--patch|--minor|--major|--set x.y.z]
 const HELP_DOCTOR: &str = "\
 airp doctor [dir]
   Health-check a package: metadata valid, format 2, files/ payload
-  present without symlinks, recorded hash matches, icon exists,
+  present with safe in-tree symlinks, recorded hash matches, icon exists,
   built .airp verifies. Exit nonzero when problems are found.
 ";
 
