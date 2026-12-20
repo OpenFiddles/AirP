@@ -24,14 +24,23 @@ fn bad_name(name: &str) -> String {
 fn base_package_json(name: &str, description: &str, icon: &str) -> Value {
     json!({
         "arch": ["any"],
+        "compat": {"runtimes": ["native"], "targets": ["native"]},
         "conflicts": [],
         "description": description,
-        "format": 2,
+        "format": 3,
         "homepage": "",
         "icon": icon,
         "license": "MIT",
         "maintainer": "",
         "name": name,
+        // Default-deny sandbox manifest: grant scopes/network/devices
+        // explicitly in package.json when the app needs them.
+        "permissions": {
+            "devices": [],
+            "filesystem": {"read": [], "write": []},
+            "network": "none"
+        },
+        "protected": false,
         "provides": [],
         "release": 1,
         "requires": {},
@@ -89,7 +98,7 @@ pub fn init(args: &[String]) -> Result<(), String> {
     make_writable(&target.join("README.md"), &readme, 0o644)?;
 
     println!("scaffolded {} package in {}", name, target.display());
-    println!("  package.json          format-2 metadata (edit description/license)");
+    println!("  package.json          format-3 metadata (edit description/license/permissions)");
     println!("  files/bin/{}   placeholder program (replace it)", name);
     println!("  README.md");
     println!("build with: airp make {}", target.display());
@@ -194,7 +203,7 @@ pub fn create(args: &[String]) -> Result<(), String> {
     }
 
     println!("created {} package project {}/", template, name);
-    println!("  package.json   format-2 metadata (edit description/license/maintainer)");
+    println!("  package.json   format-3 metadata (edit description/license/maintainer/permissions)");
     println!("  files/bin/{}   placeholder program (replace it)", name);
     if template == "desktop" {
         println!(
@@ -206,7 +215,11 @@ pub fn create(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-pub fn build_folder(dir: &str, out: Option<&Path>) -> Result<Built, String> {
+pub fn build_folder(
+    dir: &str,
+    out: Option<&Path>,
+    sign_key: Option<&Path>,
+) -> Result<Built, String> {
     let folder = Path::new(dir);
     let meta = read_meta_file(&folder.join("package.json"))?;
     let validated = validate_meta_object(&meta)?;
@@ -215,7 +228,28 @@ pub fn build_folder(dir: &str, out: Option<&Path>) -> Result<Built, String> {
         Some(path) => path.to_path_buf(),
         None => PathBuf::from(format!("{}-{}.airp", validated.name, validated.version)),
     };
-    build_airp(folder, &meta, &validated, &payload, &out_path)
+    build_airp(folder, &meta, &validated, &payload, &out_path, sign_key)
+}
+
+/// Parse a `--sign-key <path>` option out of an argument list, returning
+/// the remaining positional/flag arguments untouched.
+fn take_sign_key(args: &[String]) -> Result<(Option<PathBuf>, Vec<String>), String> {
+    let mut sign_key: Option<PathBuf> = None;
+    let mut rest: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == "--sign-key" {
+            i += 1;
+            if i >= args.len() {
+                return Err("--sign-key needs a path to a minisign secret key".to_string());
+            }
+            sign_key = Some(PathBuf::from(&args[i]));
+        } else {
+            rest.push(args[i].clone());
+        }
+        i += 1;
+    }
+    Ok((sign_key, rest))
 }
 
 pub fn print_built(built: &Built) {
@@ -229,10 +263,19 @@ pub fn print_built(built: &Built) {
         "  {} {}, {} payload file(s), {} symlink(s), payload tree sha256 {}",
         built.name, built.version, built.payload_count, built.symlink_count, built.payload_sha
     );
+    match &built.signed_key_id {
+        Some(key_id) => println!(
+            "  signed with key {}{}",
+            key_id,
+            if built.protected { " (protected package)" } else { "" }
+        ),
+        None => println!("  unsigned (sign with `airp make --sign-key <secret.key>`)"),
+    }
     println!("  install with: aircake install ./{}", built.out.display());
 }
 
 pub fn make(args: &[String]) -> Result<(), String> {
+    let (sign_key, args) = take_sign_key(args)?;
     let mut dir = ".".to_string();
     let mut out: Option<String> = None;
     let mut i = 0;
@@ -252,8 +295,42 @@ pub fn make(args: &[String]) -> Result<(), String> {
         }
         i += 1;
     }
-    let built = build_folder(&dir, out.as_deref().map(Path::new))?;
+    let built = build_folder(&dir, out.as_deref().map(Path::new), sign_key.as_deref())?;
     print_built(&built);
+    Ok(())
+}
+
+/// Sign a package folder's package.json in place (stamping the payload
+/// hash first). Folder-source protected packages ship this signed
+/// manifest; `airp make --sign-key` signs the archive instead and does
+/// not touch the source folder.
+pub fn sign(args: &[String]) -> Result<(), String> {
+    let (sign_key, args) = take_sign_key(args)?;
+    let key_path = sign_key.ok_or_else(|| {
+        "sign needs --sign-key <secret.key> (make a key with `aircake keygen`)".to_string()
+    })?;
+    let dir = args
+        .iter()
+        .find(|a| !a.starts_with("--"))
+        .map(|s| s.as_str())
+        .unwrap_or(".");
+    let folder = Path::new(dir);
+    let mut meta = read_meta_file(&folder.join("package.json"))?;
+    let validated = validate_meta_object(&meta)?;
+    let payload = collect_payload(folder, &validated.name)?;
+    crate::format3::normalize_format3(&mut meta, &validated.version)?;
+    meta.insert("format".to_string(), Value::from(3));
+    meta.insert(
+        "sha256".to_string(),
+        Value::String(payload_hash(&payload)),
+    );
+    let key = crate::format3::load_signing_key(&key_path)?;
+    let key_id = crate::format3::sign_meta(&mut meta, &key);
+    write_meta_file(&folder.join("package.json"), &meta)?;
+    println!(
+        "{} {}: package.json signed with key {}",
+        validated.name, validated.version, key_id
+    );
     Ok(())
 }
 
@@ -263,12 +340,52 @@ pub fn info(args: &[String]) -> Result<(), String> {
         .find(|a| !a.starts_with("--"))
         .ok_or_else(|| "info needs a .airp file".to_string())?;
     let archive = load_archive(file)?;
+    // Info refuses to describe a package whose signature does not verify
+    // (or a protected package with no signature), same as verify.
+    let signed_key_id = crate::format3::verify_signature(&archive.meta)?;
+    if archive.validated.format3.protected && signed_key_id.is_none() {
+        return Err(format!(
+            "{}: protected (system) package is unsigned; refusing",
+            archive.validated.name
+        ));
+    }
     let v = &archive.validated;
     println!("{} {} (release {})", v.name, v.version, v.release);
     println!("  {}", v.description);
     println!("  license:    {}", v.license);
+    println!("  format:     {}", v.format3.format);
     let arch = serde_json::to_string(&v.arch).unwrap_or_else(|_| "[\"any\"]".to_string());
     println!("  arch:       {}", arch);
+    println!(
+        "  permissions: {}",
+        crate::format3::permissions_summary(&v.format3.permissions)
+    );
+    println!(
+        "  permissions detail: {}",
+        serde_json::to_string(&v.format3.permissions).unwrap_or_default()
+    );
+    println!(
+        "  protected:  {}",
+        if v.format3.protected {
+            "yes (system package; removal needs an explicit override)"
+        } else {
+            "no"
+        }
+    );
+    println!(
+        "  compat:     {}",
+        serde_json::to_string(&v.format3.compat).unwrap_or_default()
+    );
+    if let Some(rollback) = &v.format3.rollback {
+        println!(
+            "  rollback:   {}",
+            serde_json::to_string(rollback).unwrap_or_default()
+        );
+    }
+    match &signed_key_id {
+        Some(key_id) => println!("  signature:  ed25519 verified (key {})", key_id),
+        None => println!("  signature:  unsigned"),
+    }
     if !v.maintainer.is_empty() {
         println!("  maintainer: {}", v.maintainer);
     }
@@ -381,12 +498,27 @@ pub fn update(args: &[String]) -> Result<(), String> {
     };
     meta.insert("version".to_string(), Value::String(new.clone()));
     meta.insert("sha256".to_string(), Value::String(hash.clone()));
+    // Format-3 bookkeeping: normalize defaults, point rollback at the
+    // version being replaced, and drop the now-stale signature (it
+    // covered the old version). Re-sign at build time.
+    crate::format3::normalize_format3(&mut meta, &new)?;
+    meta.insert("format".to_string(), Value::from(3));
+    if new != old {
+        meta.insert(
+            "rollback".to_string(),
+            json!({"previous_version": old}),
+        );
+    }
+    let had_signature = meta.remove("signature").is_some();
     write_meta_file(&folder.join("package.json"), &meta)?;
 
     println!(
         "{}: {} -> {} (payload sha256 {})",
         validated.name, old, new, hash
     );
+    if had_signature {
+        println!("  stale signature removed; re-sign with `airp make --sign-key <secret.key>`");
+    }
     println!("rebuild with: airp make {}", dir);
     Ok(())
 }
@@ -422,11 +554,42 @@ pub fn doctor(args: &[String]) -> Result<(), String> {
     };
 
     let fmt = field_u64(&meta, "format", 1);
-    if fmt == 2 {
-        println!("  [ok]   format is 2");
+    if fmt == 2 || fmt == 3 {
+        println!("  [ok]   format is {}", fmt);
     } else {
-        println!("  [FAIL] format is 2");
+        println!("  [FAIL] format is {} (want 2 or 3)", fmt);
         problems += 1;
+    }
+    if let Some(v) = &validated {
+        println!(
+            "  [ok]   permissions: {}",
+            crate::format3::permissions_summary(&v.format3.permissions)
+        );
+        println!(
+            "  [ok]   compat: {}",
+            serde_json::to_string(&v.format3.compat).unwrap_or_default()
+        );
+        if v.format3.protected {
+            println!("  [ok]   protected system package (builds must be signed)");
+        }
+        match crate::format3::verify_signature(&meta) {
+            Ok(Some(key_id)) => {
+                println!("  [ok]   package.json signature verified (key {})", key_id)
+            }
+            Ok(None) => {
+                if v.format3.protected {
+                    println!(
+                        "  [warn] protected package is unsigned in the source folder; build with `airp make --sign-key <secret.key>`"
+                    );
+                } else {
+                    println!("  [warn] unsigned (sign with `airp make --sign-key <secret.key>`)");
+                }
+            }
+            Err(e) => {
+                println!("  [FAIL] {}", e);
+                problems += 1;
+            }
+        }
     }
 
     let license = field_str(&meta, "license");
@@ -530,6 +693,7 @@ pub fn doctor(args: &[String]) -> Result<(), String> {
 }
 
 pub fn redo(args: &[String]) -> Result<(), String> {
+    let (sign_key, args) = take_sign_key(args)?;
     let dir = args
         .iter()
         .find(|a| !a.starts_with("--"))
@@ -552,7 +716,7 @@ pub fn redo(args: &[String]) -> Result<(), String> {
         }
     }
 
-    let built = build_folder(dir, None)?;
+    let built = build_folder(dir, None, sign_key.as_deref())?;
     print_built(&built);
     let outcome = verify_path(&built.out.to_string_lossy())?;
     println!("{}", outcome.line());
@@ -585,6 +749,11 @@ struct IndexEntry {
     requires: Value,
     conflicts: Value,
     provides: Value,
+    permissions: Value,
+    protected: bool,
+    compat: Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rollback: Option<Value>,
     source: String,
     path: String,
     sha256: String,
@@ -645,7 +814,7 @@ fn rebuild_index(repo: &Path) -> Result<usize, String> {
         };
         let sha256 = tree_hash_folder(&folder_path)?;
         let entry = IndexEntry {
-            format: 2,
+            format: validated.format3.format as u32,
             name: validated.name.clone(),
             version: validated.version.clone(),
             release: validated.release,
@@ -658,6 +827,10 @@ fn rebuild_index(repo: &Path) -> Result<usize, String> {
             requires: validated.requires.clone(),
             conflicts: default_json(&meta, "conflicts", json!([])),
             provides: default_json(&meta, "provides", json!([])),
+            permissions: validated.format3.permissions.clone(),
+            protected: validated.format3.protected,
+            compat: validated.format3.compat.clone(),
+            rollback: validated.format3.rollback.clone(),
             source: format!("{}/{}@main", base, folder_name),
             path: format!("packages/{}", folder_name),
             sha256,
@@ -802,6 +975,8 @@ fn load_push_input(target: &str) -> Result<PushInput, String> {
 }
 
 pub fn push(args: &[String]) -> Result<(), String> {
+    let (sign_key, args) = take_sign_key(args)?;
+    let args = &args[..];
     let mut target = ".".to_string();
     let mut repo_arg: Option<String> = None;
     let mut dry_run = false;
@@ -857,7 +1032,7 @@ pub fn push(args: &[String]) -> Result<(), String> {
         } else {
             input.source_dir.clone().unwrap()
         };
-        let built = build_folder(&build_dir.to_string_lossy(), Some(Path::new(&temp_out)))?;
+        let built = build_folder(&build_dir.to_string_lossy(), Some(Path::new(&temp_out)), sign_key.as_deref())?;
         print_built(&built);
         let outcome = verify_path(&temp_out)?;
         println!("{}", outcome.line());
@@ -891,7 +1066,7 @@ pub fn push(args: &[String]) -> Result<(), String> {
     let meta = read_meta_file(&dest.join("package.json"))?;
     let validated = validate_meta_object(&meta)?;
     let payload = collect_payload(&dest, &validated.name)?;
-    let built = build_airp(&dest, &meta, &validated, &payload, &out_path)?;
+    let built = build_airp(&dest, &meta, &validated, &payload, &out_path, sign_key.as_deref())?;
     print_built(&built);
     verify_path(&out_path.to_string_lossy())?;
 

@@ -23,6 +23,9 @@ pub struct Built {
     pub payload_count: usize,
     pub symlink_count: usize,
     pub payload_sha: String,
+    pub protected: bool,
+    /// Signing key id when the archive was signed, else None.
+    pub signed_key_id: Option<String>,
 }
 
 pub fn build_airp(
@@ -31,10 +34,35 @@ pub fn build_airp(
     validated: &ValidatedMeta,
     payload: &[PayloadFile],
     out: &Path,
+    sign_key: Option<&Path>,
 ) -> Result<Built, String> {
     let payload_sha = crate::meta::payload_hash(payload);
     let mut stamped = meta.clone();
+    // Stamp the normalized format-3 fields (default-deny permissions etc.)
+    // so the archive manifest is explicit even for format-2 sources.
+    let format3 = crate::format3::normalize_format3(&mut stamped, &validated.version)?;
     stamped.insert("sha256".to_string(), Value::String(payload_sha.clone()));
+    // A signature in the source folder covers the source manifest, not
+    // this stamped archive manifest, so it is never carried over: the
+    // archive is signed fresh below or shipped unsigned.
+    stamped.remove("signature");
+    if sign_key.is_some() || format3.protected {
+        // Signing and protected packages are format-3 features.
+        stamped.insert("format".to_string(), Value::from(3));
+    }
+    let signed_key_id = match sign_key {
+        Some(key_path) => {
+            let key = crate::format3::load_signing_key(key_path)?;
+            Some(crate::format3::sign_meta(&mut stamped, &key))
+        }
+        None if format3.protected => {
+            return Err(format!(
+                "{} is a protected (system) package and must be signed; build with `airp make --sign-key <secret.key>` (make a key with `aircake keygen`)",
+                validated.name
+            ));
+        }
+        None => None,
+    };
     let mut pkg_text =
         serde_json::to_string_pretty(&Value::Object(stamped)).map_err(|e| e.to_string())?;
     pkg_text.push('\n');
@@ -110,6 +138,8 @@ pub fn build_airp(
         payload_count: payload.len() - symlink_count,
         symlink_count,
         payload_sha,
+        protected: format3.protected,
+        signed_key_id,
     })
 }
 
@@ -136,6 +166,9 @@ pub struct VerifyOutcome {
     pub payload_count: usize,
     pub symlink_count: usize,
     pub hash_recorded: bool,
+    pub protected: bool,
+    /// Signing key id when a signature was present and verified.
+    pub signed_key_id: Option<String>,
 }
 
 impl VerifyOutcome {
@@ -145,9 +178,23 @@ impl VerifyOutcome {
         } else {
             "no payload hash recorded"
         };
+        let signature = match &self.signed_key_id {
+            Some(key_id) if !key_id.is_empty() => {
+                format!(", signature verified (key {})", key_id)
+            }
+            Some(_) => ", signature verified".to_string(),
+            None => ", unsigned".to_string(),
+        };
+        let protected = if self.protected { ", protected" } else { "" };
         format!(
-            "{} {}: ok ({} payload file(s), {} symlink(s), {})",
-            self.name, self.version, self.payload_count, self.symlink_count, status
+            "{} {}: ok ({} payload file(s), {} symlink(s), {}{}{})",
+            self.name,
+            self.version,
+            self.payload_count,
+            self.symlink_count,
+            status,
+            signature,
+            protected
         )
     }
 }
@@ -369,12 +416,25 @@ impl LoadedArchive {
                 self.validated.name, says, holds
             ));
         }
+        // Signature: verified whenever present; required for protected
+        // (system) packages. The signature covers the manifest including
+        // the payload hash, so it also binds the payload.
+        let signed_key_id = crate::format3::verify_signature(&self.meta)
+            .map_err(|e| format!("{}: {}", self.validated.name, e))?;
+        if self.validated.format3.protected && signed_key_id.is_none() {
+            return Err(format!(
+                "{}: protected (system) package is unsigned; refusing (build it with `airp make --sign-key <secret.key>`)",
+                self.validated.name
+            ));
+        }
         Ok(VerifyOutcome {
             name: self.validated.name.clone(),
             version: self.validated.version.clone(),
             payload_count: files.len(),
             symlink_count,
             hash_recorded,
+            protected: self.validated.format3.protected,
+            signed_key_id,
         })
     }
 }

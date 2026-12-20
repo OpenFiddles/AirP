@@ -39,6 +39,7 @@ fn run(args: &[String]) -> i32 {
                 "init" => commands::init(rest),
                 "create" => commands::create(rest),
                 "make" => commands::make(rest),
+                "sign" => commands::sign(rest),
                 "info" => commands::info(rest),
                 "verify" => commands::verify(rest),
                 "push" => commands::push(rest),

@@ -15,6 +15,9 @@ pub struct ValidatedMeta {
     pub description: String,
     pub icon: String,
     pub requires: Value,
+    /// Normalized format-3 view (format, permissions, protected, compat,
+    /// rollback, signature presence). Format-2 manifests get defaults.
+    pub format3: crate::format3::Format3,
 }
 
 pub fn valid_name(name: &str) -> bool {
@@ -75,14 +78,18 @@ pub fn validate_meta_object(meta: &Map<String, Value>) -> Result<ValidatedMeta, 
         ));
     }
     let release = field_u64(meta, "release", 1);
-    let arch = match meta.get("arch") {
-        Some(v) if !v.is_null() => v.clone(),
-        _ => Value::Array(vec![Value::String("any".to_string())]),
-    };
     let requires = match meta.get("requires") {
         Some(v) if !v.is_null() => v.clone(),
         _ => Value::Object(Map::new()),
     };
+    // Validate/normalize the format-3 fields on a copy; the caller's map
+    // is left untouched (build_airp stamps the normalized form).
+    let mut normalized = meta.clone();
+    let format3 = crate::format3::normalize_format3(&mut normalized, &version)?;
+    let arch = normalized
+        .get("arch")
+        .cloned()
+        .unwrap_or_else(|| Value::Array(vec![Value::String("any".to_string())]));
     Ok(ValidatedMeta {
         name,
         version,
@@ -94,6 +101,7 @@ pub fn validate_meta_object(meta: &Map<String, Value>) -> Result<ValidatedMeta, 
         description: field_str(meta, "description"),
         icon: field_str(meta, "icon"),
         requires,
+        format3,
     })
 }
 
